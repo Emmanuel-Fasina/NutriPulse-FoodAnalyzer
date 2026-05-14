@@ -1,0 +1,491 @@
+"""
+main.py
+Streamlit frontend for the Food Label Analyzer.
+Run with: streamlit run main.py
+"""
+import os
+import streamlit as st
+from dotenv import load_dotenv
+import pandas as pd
+
+from classes import (
+    FoodProduct,
+    OpenFoodFactsClient,
+    NutritionAnalyzer,
+    MealSuggestionGenerator,
+    FoodLog,
+    InvalidBarcodeError,
+    ProductNotFoundError,
+    APIConnectionError,
+    GeminiAPIError,
+)
+
+# Load API keys from .env
+load_dotenv()
+
+# ── PAGE CONFIG ───────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Food Label Analyzer",
+    page_icon="🥗",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+# ── CUSTOM CSS ────────────────────────────────────────────────────────────────
+st.markdown("""
+<style>
+    .main { padding-top: 1rem; }
+    .metric-card {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 8px;
+    }
+    .verdict-good     { color: #166534; font-weight: 700; }
+    .verdict-moderate { color: #92400e; font-weight: 700; }
+    .verdict-poor     { color: #991b1b; font-weight: 700; }
+    .section-title {
+        font-size: 1.1rem;
+        font-weight: 600;
+        margin-bottom: 0.5rem;
+        color: #1e293b;
+    }
+    div[data-testid="stExpander"] {
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        margin-bottom: 6px;
+    }
+    .stTabs [data-baseweb="tab"] { font-size: 1rem; padding: 8px 20px; }
+</style>
+""", unsafe_allow_html=True)
+
+# ── INITIALIZE CLIENTS (cached — created only once) ───────────────────────────
+@st.cache_resource
+def get_clients():
+    """Cache API clients and FoodLog so they aren't re-created on every rerun."""
+    return OpenFoodFactsClient(), NutritionAnalyzer(), FoodLog()
+
+off_client, analyzer, food_log = get_clients()
+
+# ── SESSION STATE ─────────────────────────────────────────────────────────────
+# These persist between Streamlit reruns (button clicks, input changes)
+for key in ["product", "analysis", "ai_result", "search_error", "multi_results"]:
+    if key not in st.session_state:
+        st.session_state[key] = None
+
+# ── HEADER ────────────────────────────────────────────────────────────────────
+col_title, col_stat = st.columns([3, 1])
+with col_title:
+    st.markdown("# 🥗 Food Label Analyzer")
+    st.caption("Scan a barcode or search by name — get AI-powered nutrition insights in plain English.")
+with col_stat:
+    st.metric("Products in Log", len(food_log), help="Total products you have saved to your food log")
+
+st.divider()
+
+# ── TABS ──────────────────────────────────────────────────────────────────────
+tab_search, tab_history = st.tabs(["🔍 Analyze Product", "📋 My Food Log"])
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 1 — SEARCH & ANALYZE
+# ══════════════════════════════════════════════════════════════════════════════
+with tab_search:
+
+    # ── Input form ────────────────────────────────────────────────────────────
+    col_form, col_tips = st.columns([2, 1])
+
+    with col_form:
+        search_mode = st.radio(
+            "Search method",
+            ["🔢 Barcode", "🔤 Product Name"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+
+        if "Barcode" in search_mode:
+            query = st.text_input(
+                "Enter barcode",
+                placeholder="e.g. 5449000000996",
+                max_chars=13,
+                help="EAN-8 (8 digits), UPC-A (12 digits), or EAN-13 (13 digits)",
+            )
+        else:
+            query = st.text_input(
+                "Enter product name",
+                placeholder="e.g. Nutella, Coca-Cola, Oreo",
+            )
+
+        search_btn = st.button(
+            "🔍  Analyze Product", type="primary", use_container_width=True
+        )
+
+    with col_tips:
+        st.markdown("**💡 Tips**")
+        st.markdown("""
+- Scan the barcode from any food package
+- Try brand names like *Kellogg's Cornflakes*
+- Works best with packaged / branded foods
+- Barcodes: 8, 12, or 13 digits only
+        """)
+
+    # ── Handle search ─────────────────────────────────────────────────────────
+    if search_btn and query.strip():
+        st.session_state.ai_result      = None
+        st.session_state.search_error   = None
+        st.session_state.multi_results  = None
+
+        with st.spinner("🌐 Fetching from Open Food Facts..."):
+            try:
+                if "Barcode" in search_mode:
+                    product = off_client.fetch_by_barcode(query.strip())
+                    st.session_state.product  = product
+                    st.session_state.analysis = analyzer.analyze(product)
+                else:
+                    results = off_client.fetch_by_name(query.strip())
+                    if len(results) == 1:
+                        st.session_state.product  = results[0]
+                        st.session_state.analysis = analyzer.analyze(results[0])
+                    else:
+                        # Let user pick from multiple results
+                        st.session_state.multi_results = results
+                        st.session_state.product       = None
+
+            except InvalidBarcodeError as e:
+                st.session_state.search_error = ("error", f"❌ Invalid barcode: {e}")
+            except ProductNotFoundError as e:
+                st.session_state.search_error = ("warning", f"🔍 Not found: {e}")
+            except APIConnectionError as e:
+                st.session_state.search_error = ("error", f"🌐 Network error: {e}")
+            except Exception as e:
+                st.session_state.search_error = ("error", f"Unexpected error: {e}")
+
+    # Show search errors
+    if st.session_state.search_error:
+        level, msg = st.session_state.search_error
+        (st.error if level == "error" else st.warning)(msg)
+
+    # ── Multiple results picker ───────────────────────────────────────────────
+    if st.session_state.multi_results:
+        st.info(f"Found {len(st.session_state.multi_results)} products. Select one:")
+        for i, p in enumerate(st.session_state.multi_results):
+            label = f"{p.name}"
+            if p.brands:   label += f" — {p.brands}"
+            if p.quantity: label += f" ({p.quantity})"
+            if st.button(label, key=f"pick_{i}"):
+                st.session_state.product       = p
+                st.session_state.analysis      = analyzer.analyze(p)
+                st.session_state.multi_results = None
+                st.session_state.ai_result     = None
+                st.rerun()
+
+    # ── Display product ───────────────────────────────────────────────────────
+    if st.session_state.product:
+        product  = st.session_state.product
+        analysis = st.session_state.analysis
+        verdict  = analyzer.get_summary_verdict(product)
+        daily    = analyzer.get_daily_percent(product)
+        concerns = analyzer.get_concerns(product)
+
+        st.divider()
+
+        # ── Product header ────────────────────────────────────────────────────
+        col_img, col_info = st.columns([1, 3])
+
+        with col_img:
+            if product.image_url:
+                st.image(product.image_url, width=180)
+            else:
+                st.markdown(
+                    '<div style="width:160px;height:160px;background:#f1f5f9;'
+                    'border-radius:12px;display:flex;align-items:center;'
+                    'justify-content:center;font-size:3rem">🥫</div>',
+                    unsafe_allow_html=True
+                )
+
+        with col_info:
+            st.markdown(f"## {product.name}")
+
+            meta_parts = []
+            if product.brands:   meta_parts.append(f"🏷️ {product.brands}")
+            if product.quantity: meta_parts.append(f"📦 {product.quantity}")
+            if product.barcode:  meta_parts.append(f"🔢 {product.barcode}")
+            st.caption("  ·  ".join(meta_parts))
+
+            st.markdown("")
+
+            # Verdict badge
+            verdict_styles = {
+                "good":     ("🟢", "Good choice", "#dcfce7", "#166534"),
+                "moderate": ("🟡", "Moderate",    "#fef9c3", "#92400e"),
+                "poor":     ("🔴", "Use sparingly","#fee2e2", "#991b1b"),
+            }
+            icon, label, bg, fg = verdict_styles.get(verdict, ("⚪","Unknown","#f1f5f9","#374151"))
+            st.markdown(
+                f'<span style="background:{bg};color:{fg};padding:6px 14px;'
+                f'border-radius:99px;font-weight:600;font-size:0.95rem">'
+                f'{icon} {label}</span>',
+                unsafe_allow_html=True
+            )
+
+            # Nutri-Score
+            if product.nutriscore:
+                score_color = {"A":"#166534","B":"#4d7c0f","C":"#92400e","D":"#b45309","E":"#991b1b"}
+                color = score_color.get(product.nutriscore, "#374151")
+                st.markdown(
+                    f'&nbsp;&nbsp;<span style="background:{color};color:white;padding:5px 12px;'
+                    f'border-radius:6px;font-weight:700;font-size:0.95rem">'
+                    f'Nutri-Score {product.nutriscore}</span>',
+                    unsafe_allow_html=True
+                )
+
+            if concerns:
+                st.markdown(
+                    f"<br><small style='color:#991b1b'>⚠️ High in: "
+                    f"{', '.join(c.replace('_',' ').title() for c in concerns)}</small>",
+                    unsafe_allow_html=True
+                )
+
+        st.divider()
+
+        # ── Nutrition metrics ─────────────────────────────────────────────────
+        st.markdown("### 📊 Nutrition per 100g")
+
+        nutrient_display = {
+            "energy_kcal":   ("Calories",      "kcal"),
+            "fat":           ("Fat",            "g"),
+            "saturated_fat": ("Saturated Fat",  "g"),
+            "sugars":        ("Sugars",         "g"),
+            "carbohydrates": ("Carbohydrates",  "g"),
+            "proteins":      ("Protein",        "g"),
+            "salt":          ("Salt",           "g"),
+            "fiber":         ("Fibre",          "g"),
+        }
+
+        icon_map  = {"green": "🟢", "amber": "🟡", "red": "🔴", "gray": "⚪"}
+        label_map = {"low": "Low", "medium": "Medium", "high": "HIGH ⚠️", "unknown": "N/A"}
+
+        cols = st.columns(4)
+        for i, (key, (label, unit)) in enumerate(nutrient_display.items()):
+            val  = product.nutrients.get(key)
+            flag = analysis.get(key, {})
+            icon = icon_map.get(flag.get("color", "gray"), "⚪")
+            pct  = daily.get(key)
+            lvl  = label_map.get(flag.get("level", "unknown"), "N/A")
+
+            with cols[i % 4]:
+                if val is not None:
+                    delta_str = f"{pct}% daily" if pct else None
+                    st.metric(
+                        label=f"{icon} {label} ({unit})",
+                        value=val,
+                        delta=delta_str,
+                        delta_color="off",
+                        help=f"Classification: {lvl}",
+                    )
+                else:
+                    st.metric(label=f"⚪ {label} ({unit})", value="N/A")
+
+        st.divider()
+
+        # ── Allergen warning ──────────────────────────────────────────────────
+        st.markdown("### 🚨 Allergen Information")
+        if product.allergens:
+            allergen_tags = "  ".join(
+                f'<span style="background:#fee2e2;color:#991b1b;padding:3px 10px;'
+                f'border-radius:99px;font-weight:600;font-size:0.85rem">⚠️ {a}</span>'
+                for a in product.allergens
+            )
+            st.markdown(allergen_tags, unsafe_allow_html=True)
+            st.caption("Always verify allergen information on the physical product label.")
+        else:
+            st.success("✅ No common allergens detected in the ingredients list.")
+
+        # ── Ingredients ───────────────────────────────────────────────────────
+        st.divider()
+        if product.ingredients:
+            with st.expander(f"🧪 Full Ingredients List ({len(product.ingredients)} items)"):
+                # Display in a wrapped grid of tags
+                tags_html = "  ".join(
+                    f'<span style="background:#f1f5f9;color:#374151;padding:3px 10px;'
+                    f'border-radius:6px;font-size:0.82rem;display:inline-block;'
+                    f'margin:2px">{ing}</span>'
+                    for ing in product.ingredients
+                )
+                st.markdown(tags_html, unsafe_allow_html=True)
+        else:
+            st.info("ℹ️ No ingredient list available for this product in the database.")
+
+        # ── AI Analysis ───────────────────────────────────────────────────────
+        st.divider()
+        st.markdown("### 🤖 AI Nutrition Breakdown")
+
+        if st.session_state.ai_result is None:
+            ai_btn = st.button(
+                "✨ Generate AI Analysis",
+                use_container_width=True,
+                help="Uses your Gemini API key to explain this product in plain English",
+            )
+            if ai_btn:
+                key = os.getenv("GEMINI_API_KEY")
+                if not key:
+                    st.error("❌ GEMINI_API_KEY not found. Check your .env file.")
+                else:
+                    with st.spinner("🤖 Asking Gemini AI to analyze this product..."):
+                        try:
+                            gen    = MealSuggestionGenerator()
+                            result = gen.generate_analysis(product)
+                            st.session_state.ai_result = result
+                        except GeminiAPIError as e:
+                            st.error(f"AI error: {e}")
+
+        if st.session_state.ai_result:
+            r = st.session_state.ai_result
+
+            with st.expander("📝 Plain-English Explanation", expanded=True):
+                txt = r.get("explanation", "")
+                st.markdown(txt if txt else "*No explanation generated.*")
+
+            with st.expander("⚠️ Health Concerns"):
+                txt = r.get("health_concerns", "")
+                st.markdown(txt if txt else "*No health concerns flagged.*")
+
+            with st.expander("🚨 Allergen Details"):
+                txt = r.get("allergen_notes", "")
+                st.markdown(txt if txt else "*No allergen notes.*")
+
+            with st.expander("🥗 Healthier Alternatives"):
+                txt = r.get("alternatives", "")
+                st.markdown(txt if txt else "*No alternatives generated.*")
+
+            with st.expander("👨‍🍳 Recipe Suggestion"):
+                txt = r.get("recipe", "")
+                st.markdown(txt if txt else "*No recipe generated.*")
+
+        # ── Save to log ───────────────────────────────────────────────────────
+        st.divider()
+        st.markdown("### 💾 Save to Food Log")
+        col_note, col_save = st.columns([3, 1])
+        with col_note:
+            note = st.text_input(
+                "Add a personal note (optional)",
+                placeholder="e.g. Had this for breakfast, comparing brands...",
+                label_visibility="collapsed",
+            )
+        with col_save:
+            if st.button("💾 Save to Log", use_container_width=True):
+                try:
+                    food_log.add_entry(product, notes=note)
+                    st.success(f"✅ '{product.name}' saved to your food log!")
+                    st.cache_resource.clear()
+                    st.rerun()
+                except IOError as e:
+                    st.error(f"Save failed: {e}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 2 — FOOD LOG HISTORY
+# ══════════════════════════════════════════════════════════════════════════════
+with tab_history:
+
+    st.markdown(f"### 📋 Your Food Log — {len(food_log)} products saved")
+
+    if len(food_log) == 0:
+        st.info(
+            "Your food log is empty. "
+            "Go to the **Analyze Product** tab, scan something, "
+            "and click **Save to Log**."
+        )
+    else:
+        df = food_log.to_dataframe()
+
+        # ── Summary metrics ───────────────────────────────────────────────────
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total Products", len(food_log))
+
+        if "nutrient_sugars" in df.columns:
+            avg_sugar = df["nutrient_sugars"].dropna().mean()
+            c2.metric("Avg Sugar / 100g", f"{avg_sugar:.1f}g")
+
+        if "nutrient_energy_kcal" in df.columns:
+            avg_cal = df["nutrient_energy_kcal"].dropna().mean()
+            c3.metric("Avg Calories / 100g", f"{avg_cal:.0f}")
+
+        if "nutrient_salt" in df.columns:
+            avg_salt = df["nutrient_salt"].dropna().mean()
+            c4.metric("Avg Salt / 100g", f"{avg_salt:.2f}g")
+
+        st.divider()
+
+        # ── Filterable data table ─────────────────────────────────────────────
+        display_cols = [c for c in [
+            "logged_at", "name", "brands", "nutriscore",
+            "nutrient_energy_kcal", "nutrient_sugars",
+            "nutrient_fat", "nutrient_salt", "notes",
+        ] if c in df.columns]
+
+        # Friendly column names
+        rename_map = {
+            "logged_at":            "Date",
+            "name":                 "Product",
+            "brands":               "Brand",
+            "nutriscore":           "Score",
+            "nutrient_energy_kcal": "Calories",
+            "nutrient_sugars":      "Sugars (g)",
+            "nutrient_fat":         "Fat (g)",
+            "nutrient_salt":        "Salt (g)",
+            "notes":                "Notes",
+        }
+
+        display_df = df[display_cols].rename(columns=rename_map)
+
+        # Clean up the date column
+        if "Date" in display_df.columns:
+            display_df["Date"] = pd.to_datetime(
+                display_df["Date"], errors="coerce"
+            ).dt.strftime("%d %b %Y, %H:%M")
+
+        st.dataframe(
+            display_df,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.divider()
+
+        # ── Nutriscore breakdown ──────────────────────────────────────────────
+        if "Score" in display_df.columns:
+            score_counts = display_df["Score"].dropna().value_counts()
+            if not score_counts.empty:
+                st.markdown("**Nutri-Score breakdown of your scanned products:**")
+                score_cols = st.columns(len(score_counts))
+                for i, (score, count) in enumerate(score_counts.items()):
+                    color_map = {"A":"#dcfce7","B":"#d9f99d","C":"#fef9c3","D":"#fed7aa","E":"#fee2e2"}
+                    bg = color_map.get(score, "#f1f5f9")
+                    score_cols[i].markdown(
+                        f'<div style="background:{bg};text-align:center;padding:12px;'
+                        f'border-radius:10px"><b style="font-size:1.5rem">{score}</b>'
+                        f'<br><small>{count} product{"s" if count!=1 else ""}</small></div>',
+                        unsafe_allow_html=True
+                    )
+                st.markdown("")
+
+        # ── Export & clear ────────────────────────────────────────────────────
+        col_dl, col_clr, col_gap2 = st.columns([1, 1, 2])
+
+        with col_dl:
+            csv_bytes = df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="⬇️ Download CSV",
+                data=csv_bytes,
+                file_name="food_log.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        with col_clr:
+            if st.button("🗑️ Clear All", type="secondary", use_container_width=True):
+                food_log.clear()
+                st.cache_resource.clear()
+                st.rerun()
