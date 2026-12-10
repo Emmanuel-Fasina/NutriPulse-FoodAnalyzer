@@ -50,7 +50,7 @@ class OpenFoodFactsClient:
                      "caseinate", "lactose", "yogurt", "yoghurt", "ghee"],
             "Egg": ["egg", "eggs", "albumin"],
             "Peanuts": ["peanut", "peanuts", "groundnut", "groundnuts", "arachis"],
-            "Tree nuts": ["nuts", "almond", "almonds", "hazelnut", "hazelnuts", "walnut",
+            "Tree nuts": ["nut", "nuts", "almond", "almonds", "hazelnut", "hazelnuts", "walnut",
                           "walnuts", "cashew", "cashews", "pecan", "pecans", "pistachio",
                           "pistachios", "macadamia", "brazil nut", "brazil nuts"],
             "Gluten": ["gluten", "wheat", "barley", "rye", "spelt"],
@@ -65,7 +65,7 @@ class OpenFoodFactsClient:
         # so "almond milk" still flags Tree nuts and "peanut butter" still flags Peanuts.
     NON_ALLERGEN_PHRASES = [
             (r"\b(coconut|almond|oat|soy|soya|rice|cashew|hemp) (milk|cream)\b", r"\1 drink"),
-            (r"\b(cocoa|shea|peanut|almond|cashew|apple) butter\b", r"\1 spread"),
+            (r"\b(cocoa|shea|peanut|almond|cashew|hazelnut|apple|nut) butter\b", r"\1 spread"),
             (r"\bcream of tartar\b", "tartaric salt"),
         ]
     
@@ -232,14 +232,24 @@ class OpenFoodFactsClient:
             for p in parts
             if len(p.strip()) > 1
         ]
-
+    @staticmethod
+    def _to_float(val):
+        """Convert 12.5, "12.5" or "12.5 g" to a float. Returns None if impossible."""
+        if val is None or val == "":
+            return None
+        try:
+            return float(val)                        # normal case: 12.5 or "12.5"
+        except (TypeError, ValueError):
+            match = NUTRIENT_NUM.search(str(val))    # messy case: "12.5 g"
+            if not match:
+                return None
+            try:
+                return float(match.group())
+            except ValueError:                       # regex matched something like "."
+                return None
+            
     def _parse_nutrients(self, raw: dict) -> dict:
-        """Extract standardized nutrient values per 100g.
-
-        Uses regex to handle cases where the API returns a string
-        like '12.5 g' instead of a plain float.
-        """
-        # Map our clean keys → possible OFF field names
+        """Extract standardized nutrient values per 100g."""
         field_map = {
             "energy_kcal":   ["energy-kcal_100g"],
             "fat":           ["fat_100g"],
@@ -255,48 +265,21 @@ class OpenFoodFactsClient:
         result = {}
         for our_key, candidates in field_map.items():
             for candidate in candidates:
-                val = raw.get(candidate)
-                if val is not None:
-                    try:
-                        number = float(val)                     # normal case: 12.5 or "12.5"
-                    except (TypeError, ValueError):
-                        match = NUTRIENT_NUM.search(str(val))   # messy case: "12.5 g"
-                        number = float(match.group()) if match else None
-                    if number is not None:
-                        result[our_key] = round(number, 2)
-                    break  # found a candidate — stop trying others
+                number = self._to_float(raw.get(candidate))
+                if number is not None:
+                    result[our_key] = round(number, 2)
+                    break  # found a usable value — stop trying others
 
         # Fallback: convert kJ → kcal if only kJ available
         if "energy_kcal" not in result:
-            kj = raw.get("energy-kj_100g") or raw.get("energy_100g")
-            if kj:
-                result["energy_kcal"] = round(float(kj) / 4.184, 1)
+            kj = self._to_float(raw.get("energy-kj_100g"))
+            if kj is None:
+                kj = self._to_float(raw.get("energy_100g"))
+            if kj is not None:
+                result["energy_kcal"] = round(kj / 4.184, 1)
 
         return result
-
-    # def _detect_allergens(self, tags: list, ingredients_text: str) -> list:
-    #     """Detect allergens from official tags + ingredient text scan.
-
-    #     Strategy:
-    #         1. Parse OFF allergen_tags (authoritative)
-    #         2. Scan ingredient text for known allergen keywords (fallback)
-    #     """
-    #     found = set()
-
-    #     # Official tags: ['en:milk', 'en:gluten', ...]
-    #     for tag in tags:
-    #         clean = tag.replace("en:", "").replace("-", " ").strip()
-    #         if clean:
-    #             found.add(clean.capitalize())
-
-    #     # Text scan fallback
-    #     text_lower = ingredients_text.lower()
-    #     for allergen in self.COMMON_ALLERGENS:
-    #         if allergen in text_lower and allergen.capitalize() not in found:
-    #             found.add(allergen.capitalize())
-
-    #     return sorted(found)
-    
+ 
     # One compiled pattern per allergen. \b = whole words only, so "eggplant" won't match "egg".
     _ALLERGEN_PATTERNS = {
         name: re.compile(

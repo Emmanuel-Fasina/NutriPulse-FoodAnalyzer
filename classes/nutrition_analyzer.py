@@ -3,12 +3,8 @@ classes/nutrition_analyzer.py
 Analyzes nutrient values and produces traffic-light flags
 based on UK FSA / WHO thresholds per 100g.
 """
-import re
 from .exceptions import IncompleteDataError
 from .food_product import FoodProduct
-
-NUTRIENT_REGEX = re.compile(r"[\d.]+")  # extracts number from "12.5 g"
-
 
 class NutritionAnalyzer:
     """Classifies nutrient levels and generates health flags.
@@ -122,23 +118,4 @@ class NutritionAnalyzer:
         # flags = self.analyze(product)
         flags = {k: v for k, v in self.analyze(product).items() if k in self.VERDICT_NUTRIENTS}
         return [k for k, v in flags.items() if v["level"] == "high"]
-
-    @staticmethod
-    def extract_number(text: str):
-        """Extract a float from a string like '12.5 g' or '350 kcal'.
-
-        Returns:
-            float if a number is found, else None
-        """
-        if text is None or text == "":
-            return None
-
-        # Try a direct conversion first: handles real numbers and scientific notation
-        try:
-            return float(text)
-        except (TypeError, ValueError):
-            pass
-
-        # Fall back to the regex for values with units or extra text
-        match = NUTRIENT_REGEX.search(str(text).replace(",", ""))
-        return float(match.group()) if match else None
+    

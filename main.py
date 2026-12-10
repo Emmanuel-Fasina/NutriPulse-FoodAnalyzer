@@ -117,79 +117,66 @@ with tab_search:
         else:
             is_barcode  = clean_query.isdigit() and len(clean_query) in [8, 12, 13]
         
-        max_retries = 3
-        retry_delay = 1.5
+            max_retries = 3
+            retry_delay = 1.5
 
-        with st.spinner("Fetching data from Open Food Facts..."):
-            for attempt in range(max_retries):
-                try:
-                    if is_barcode:
-                        product = off_client.fetch_by_barcode(clean_query)
-                        st.session_state.product  = product
-                        st.session_state.analysis = analyzer.analyze(product)
-                    else:
-                        results = off_client.fetch_by_name(clean_query)
-                        if len(results) == 1:
-                            st.session_state.product  = results[0]
-                            st.session_state.analysis = analyzer.analyze(results[0])
+            with st.spinner("Fetching data from Open Food Facts..."):
+                for attempt in range(max_retries):
+                    try:
+                        if is_barcode:
+                            product = off_client.fetch_by_barcode(clean_query)
+                            analysis = analyzer.analyze(product)
+                            st.session_state.product  = product
+                            st.session_state.analysis = analysis
                         else:
-                            st.session_state.multi_results = results
-                            st.session_state.product       = None
-                    
-                    break # Success, exit retry loop
-
-                except InvalidBarcodeError:
-                    st.session_state.search_error = ("error", "That barcode doesn't look right. Please double-check the numbers.")
-                    break
-                    
-                except ProductNotFoundError:
-                    st.session_state.search_error = ("warning", f"We couldn't find '{clean_query}' in the database.")
-                    break
-                    
-                # except (APIConnectionError, Exception) as e:
-                #     if attempt < max_retries - 1:
-                #         time.sleep(retry_delay)
-                #         continue
-                #     else:
-                #         error_str = str(e).lower()
-                #         if "503" in error_str or "502" in error_str or "500" in error_str:
-                #             msg = "The Open Food Facts database is currently overloaded or undergoing maintenance. Please try again in a few minutes."
-                #         elif "timeout" in error_str:
-                #             msg = "The database is responding too slowly right now. Please try again."
-                #         else:
-                #             msg = "We couldn't connect to the database. Please check your internet connection and try again."
+                            results = off_client.fetch_by_name(clean_query)
+                            if len(results) == 1:
+                                analysis = analyzer.analyze(results[0])
+                                st.session_state.product  = results[0]
+                                st.session_state.analysis = analysis
+                            else:
+                                st.session_state.multi_results = results
+                                st.session_state.product       = None
                         
-                #         st.session_state.search_error = ("error", msg)
+                        break # Success, exit retry loop
+
+                    except InvalidBarcodeError:
+                        st.session_state.search_error = ("error", "That barcode doesn't look right. Please double-check the numbers.")
+                        break
                 
-                except InvalidBarcodeError:
-                    st.session_state.search_error = ("error", "That barcode doesn't look right. Please double-check the numbers.")
-                    break
+                    except ProductNotFoundError:
+                        st.session_state.search_error = ("warning", f"We couldn't find '{clean_query}' in the database.")
+                        break
 
-                except ProductNotFoundError:
-                    st.session_state.search_error = ("warning", f"We couldn't find '{clean_query}' in the database.")
-                    break
+                    except ValueError as e:
+                        # Bad input, e.g. a search that's too short; retrying won't help
+                        st.session_state.search_error = ("warning", str(e))
+                        break
 
-                except ValueError as e:
-                    # Bad input, e.g. a search that's too short; retrying won't help
-                    st.session_state.search_error = ("warning", str(e))
-                    break
+                    except APIHTTPError as e:
+                        # Server rejected the request (4xx); retrying won't help
+                        st.session_state.search_error = ("error", str(e))
+                        break
 
-                except APIHTTPError as e:
-                    # Server rejected the request (4xx); retrying won't help
-                    st.session_state.search_error = ("error", str(e))
-                    break
+                    except APIConnectionError as e:
+                        # Only temporary problems are retried: no connection, timeout, 429, 5xx
+                        if attempt < max_retries - 1:
+                            time.sleep(retry_delay * (attempt + 1))   # 1.5s, then 3s
+                            continue
+                        st.session_state.search_error = ("error", str(e))
+                    except IncompleteDataError:
+                        st.session_state.search_error = (
+                            "warning",
+                            "This product doesn't have enough data to analyze. "
+                            "Try a different barcode or search by name."
+                        )
+                        st.session_state.product = None
+                        break
 
-                except APIConnectionError as e:
-                    # Only temporary problems are retried: no connection, timeout, 429, 5xx
-                    if attempt < max_retries - 1:
-                        time.sleep(retry_delay * (attempt + 1))   # 1.5s, then 3s
-                        continue
-                    st.session_state.search_error = ("error", str(e))
-
-                except Exception as e:
-                    # Unexpected bug: report it once, don't retry, don't blame the network
-                    st.session_state.search_error = ("error", f"Something went wrong while loading this product: {e}")
-                    break
+                    except Exception as e:
+                        # Unexpected bug: report it once, don't retry, don't blame the network
+                        st.session_state.search_error = ("error", f"Something went wrong while loading this product: {e}")
+                        break
 
         if st.session_state.search_error:
             level, msg = st.session_state.search_error
@@ -201,17 +188,23 @@ with tab_search:
             f"Found {len(st.session_state.multi_results)} results. Select one:",
             icon=":material/list:"
         )
+        ## testing the try/except block w/out CLAUDE
         for i, p in enumerate(st.session_state.multi_results):
-            label = p.name
-            if p.brands:   label += f" — {p.brands}"
-            if p.quantity: label += f" ({p.quantity})"
-            if st.button(label, key=f"pick_{i}", icon=":material/chevron_right:"):
-                st.session_state.product       = p
-                st.session_state.analysis      = analyzer.analyze(p)
-                st.session_state.multi_results = None
-                st.session_state.ai_result     = None
-                st.rerun()
-
+                label = p.name
+                if p.brands:   label += f" — {p.brands}"
+                if p.quantity: label += f" ({p.quantity})"
+                if st.button(label, key=f"pick_{i}", icon=":material/chevron_right:"):
+                    try:
+                        analysis = analyzer.analyze(p)
+                    except IncompleteDataError:
+                        st.warning(f"'{p.name}' doesn't have enough data to analyze. Pick another result.",
+                        icon=":material/warning:")
+                    else:    
+                        st.session_state.product       = p
+                        st.session_state.analysis      = analyzer.analyze(p)
+                        st.session_state.multi_results = None
+                        st.session_state.ai_result     = None
+                        st.rerun()
     # ── Display product ───────────────────────────────────────────────────────
     if st.session_state.product:
         product  = st.session_state.product
@@ -333,7 +326,7 @@ with tab_search:
                 )
                 st.markdown(allergen_html, unsafe_allow_html=True)
             else:
-                st.success("No common allergens detected.", icon=":material/check_circle:")
+                st.info(off_client.NO_ALLERGENS_MESSAGE, icon=":material/info:")
 
         # ── AI Analysis ───────────────────────────────────────────────────────
         st.divider()

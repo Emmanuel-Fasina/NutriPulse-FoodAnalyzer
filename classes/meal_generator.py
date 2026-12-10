@@ -108,7 +108,7 @@ class MealSuggestionGenerator:
         
         nutrients_str   = "\n".join(nutrient_lines) or "  No nutrient data available"
         ingredients_str = ", ".join(product.ingredients[:20]) if product.ingredients else "Not listed"
-        allergens_str   = ", ".join(product.allergens) if product.allergens else "None detected"
+        allergens_str = ", ".join(product.allergens) if product.allergens else "None listed in the database"
 
         return f"""Analyze this food product. You are a helpful nutritionist.
 Respond in STRICT JSON format. Do not use markdown blocks.
