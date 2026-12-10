@@ -1,5 +1,5 @@
 .env
-data/food_log.json
+classes/data/food_log.json
 data/food_log.csv
 __pycache__/
 *.pyc
