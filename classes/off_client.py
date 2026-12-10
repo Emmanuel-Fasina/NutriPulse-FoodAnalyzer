@@ -8,7 +8,7 @@ import re
 import requests
 from .food_product import FoodProduct
 from .exceptions import (
-    InvalidBarcodeError, ProductNotFoundError, APIConnectionError
+    InvalidBarcodeError, ProductNotFoundError, APIConnectionError, APIHTTPError
 )
 
 # ── Compiled regex patterns (compile once for performance) ────────────────────
@@ -37,14 +37,38 @@ class OpenFoodFactsClient:
     )
 
     # Known allergens for text-scan fallback
-    COMMON_ALLERGENS = [
-        "milk", "dairy", "lactose", "egg", "eggs", "wheat", "gluten",
-        "soy", "soya", "peanut", "peanuts", "almond", "almonds",
-        "cashew", "walnut", "walnuts", "hazelnut", "hazelnuts",
-        "fish", "shellfish", "shrimp", "crab", "lobster", "sesame",
-        "mustard", "celery", "lupin", "molluscs", "sulphite",
-    ]
+    # COMMON_ALLERGENS = [
+    #     "milk", "dairy", "lactose", "egg", "eggs", "wheat", "gluten",
+    #     "soy", "soya", "peanut", "peanuts", "almond", "almonds",
+    #     "cashew", "walnut", "walnuts", "hazelnut", "hazelnuts",
+    #     "fish", "shellfish", "shrimp", "crab", "lobster", "sesame",
+    #     "mustard", "celery", "lupin", "molluscs", "sulphite",
+    # ]
 
+    ALLERGEN_TERMS = {
+            "Milk": ["milk", "buttermilk", "butter", "cream", "cheese", "whey", "casein",
+                     "caseinate", "lactose", "yogurt", "yoghurt", "ghee"],
+            "Egg": ["egg", "eggs", "albumin"],
+            "Peanuts": ["peanut", "peanuts", "groundnut", "groundnuts", "arachis"],
+            "Tree nuts": ["nuts", "almond", "almonds", "hazelnut", "hazelnuts", "walnut",
+                          "walnuts", "cashew", "cashews", "pecan", "pecans", "pistachio",
+                          "pistachios", "macadamia", "brazil nut", "brazil nuts"],
+            "Gluten": ["gluten", "wheat", "barley", "rye", "spelt"],
+            "Soy": ["soy", "soya", "soybean", "soybeans"],
+            "Fish": ["fish", "anchovy", "anchovies", "cod", "salmon", "tuna"],
+            "Shellfish": ["shellfish", "shrimp", "prawn", "prawns", "crab", "lobster"],
+            "Sesame": ["sesame", "tahini"],
+        }
+    
+        # Phrases that contain an allergen word but aren't that allergen.
+        # The non-allergen word is rewritten and the rest is kept,
+        # so "almond milk" still flags Tree nuts and "peanut butter" still flags Peanuts.
+    NON_ALLERGEN_PHRASES = [
+            (r"\b(coconut|almond|oat|soy|soya|rice|cashew|hemp) (milk|cream)\b", r"\1 drink"),
+            (r"\b(cocoa|shea|peanut|almond|cashew|apple) butter\b", r"\1 spread"),
+            (r"\bcream of tartar\b", "tartaric salt"),
+        ]
+    
     def __init__(self, timeout: int = 10):
         """
         Args:
@@ -96,7 +120,12 @@ class OpenFoodFactsClient:
         except requests.Timeout:
             raise APIConnectionError(f"Timed out after {self.timeout}s. Try again.")
         except requests.HTTPError as e:
-            raise APIConnectionError(f"HTTP error: {e}")
+            status = e.response.status_code if e.response is not None else "?"
+            if status == 429:
+                raise APIConnectionError("Too many requests. Wait a moment and try again.")
+            if isinstance(status, int) and status >= 500:
+                raise APIConnectionError(f"Food database is unavailable right now (HTTP {status}). Try again later.")
+            raise APIHTTPError(f"Request was rejected (HTTP {status}).")
 
         # Step 3: parse JSON and check product was found
         data = resp.json()
@@ -137,6 +166,13 @@ class OpenFoodFactsClient:
             raise APIConnectionError("No internet connection.")
         except requests.Timeout:
             raise APIConnectionError("Search timed out. Try again.")
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else "?"
+            if status == 429:
+                raise APIConnectionError("Too many requests. Wait a moment and try again.")
+            if isinstance(status, int) and status >= 500:
+                raise APIConnectionError(f"Food database is unavailable right now (HTTP {status}). Try again later.")
+            raise APIHTTPError(f"Request was rejected (HTTP {status}).")
 
         raw_products = resp.json().get("products", [])
         if not raw_products:
@@ -157,7 +193,10 @@ class OpenFoodFactsClient:
     def _parse_product(self, barcode: str, raw: dict) -> FoodProduct:
         """Coordinate parsing of all fields from a raw OFF product dict."""
         name = (raw.get("product_name") or "Unknown Product").strip()
-
+        # Only accept real Nutri-Score letters (OFF can send "unknown" etc.)
+        grade = (raw.get("nutriscore_grade") or "").upper()
+        if grade not in ("A", "B", "C", "D", "E"):
+            grade = None
         return FoodProduct(
             barcode     = barcode,
             name        = name,
@@ -171,7 +210,7 @@ class OpenFoodFactsClient:
             brands      = raw.get("brands", ""),
             quantity    = raw.get("quantity", ""),
             categories  = raw.get("categories", ""),
-            nutriscore  = (raw.get("nutriscore_grade") or "").upper() or None,
+            nutriscore  = grade,
         )
 
     def _clean_ingredients(self, raw: str) -> list:
@@ -202,7 +241,7 @@ class OpenFoodFactsClient:
         """
         # Map our clean keys → possible OFF field names
         field_map = {
-            "energy_kcal":   ["energy-kcal_100g", "energy_100g"],
+            "energy_kcal":   ["energy-kcal_100g"],
             "fat":           ["fat_100g"],
             "saturated_fat": ["saturated-fat_100g"],
             "carbohydrates": ["carbohydrates_100g"],
@@ -218,9 +257,13 @@ class OpenFoodFactsClient:
             for candidate in candidates:
                 val = raw.get(candidate)
                 if val is not None:
-                    match = NUTRIENT_NUM.search(str(val))
-                    if match:
-                        result[our_key] = round(float(match.group()), 2)
+                    try:
+                        number = float(val)                     # normal case: 12.5 or "12.5"
+                    except (TypeError, ValueError):
+                        match = NUTRIENT_NUM.search(str(val))   # messy case: "12.5 g"
+                        number = float(match.group()) if match else None
+                    if number is not None:
+                        result[our_key] = round(number, 2)
                     break  # found a candidate — stop trying others
 
         # Fallback: convert kJ → kcal if only kJ available
@@ -231,25 +274,65 @@ class OpenFoodFactsClient:
 
         return result
 
+    # def _detect_allergens(self, tags: list, ingredients_text: str) -> list:
+    #     """Detect allergens from official tags + ingredient text scan.
+
+    #     Strategy:
+    #         1. Parse OFF allergen_tags (authoritative)
+    #         2. Scan ingredient text for known allergen keywords (fallback)
+    #     """
+    #     found = set()
+
+    #     # Official tags: ['en:milk', 'en:gluten', ...]
+    #     for tag in tags:
+    #         clean = tag.replace("en:", "").replace("-", " ").strip()
+    #         if clean:
+    #             found.add(clean.capitalize())
+
+    #     # Text scan fallback
+    #     text_lower = ingredients_text.lower()
+    #     for allergen in self.COMMON_ALLERGENS:
+    #         if allergen in text_lower and allergen.capitalize() not in found:
+    #             found.add(allergen.capitalize())
+
+    #     return sorted(found)
+    
+    # One compiled pattern per allergen. \b = whole words only, so "eggplant" won't match "egg".
+    _ALLERGEN_PATTERNS = {
+        name: re.compile(
+            r"\b(?:" + "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)) + r")\b"
+        )
+        for name, terms in ALLERGEN_TERMS.items()
+    }
+
+    NO_ALLERGENS_MESSAGE = "None listed in the database. Always check the package."
+
+    def _match_allergens(self, text: str) -> set:
+        """Return canonical allergen names whose whole-word terms appear in text."""
+        return {name for name, pattern in self._ALLERGEN_PATTERNS.items() if pattern.search(text)}
+
     def _detect_allergens(self, tags: list, ingredients_text: str) -> list:
-        """Detect allergens from official tags + ingredient text scan.
+        """Detect allergens from official tags + whole-word ingredient text scan.
 
         Strategy:
-            1. Parse OFF allergen_tags (authoritative)
-            2. Scan ingredient text for known allergen keywords (fallback)
+            1. Parse OFF allergen_tags (authoritative), normalized to canonical names
+            2. Scan ingredient text for whole-word allergen terms (fallback)
         """
         found = set()
 
-        # Official tags: ['en:milk', 'en:gluten', ...]
-        for tag in tags:
-            clean = tag.replace("en:", "").replace("-", " ").strip()
-            if clean:
-                found.add(clean.capitalize())
+        # Official tags: ['en:milk', 'en:peanuts', 'fr:lait', ...]
+        for tag in tags or []:
+            clean = re.sub(r"^[a-z]{2,3}:", "", tag.lower()).replace("-", " ").strip()
+            if not clean:
+                continue
+            matches = self._match_allergens(clean)
+            # Unknown tags are kept as-is rather than silently dropped
+            found |= matches if matches else {clean.capitalize()}
 
         # Text scan fallback
-        text_lower = ingredients_text.lower()
-        for allergen in self.COMMON_ALLERGENS:
-            if allergen in text_lower and allergen.capitalize() not in found:
-                found.add(allergen.capitalize())
+        text = (ingredients_text or "").lower()
+        for pattern, replacement in self.NON_ALLERGEN_PHRASES:
+            text = re.sub(pattern, replacement, text)
+        found |= self._match_allergens(text)
 
         return sorted(found)

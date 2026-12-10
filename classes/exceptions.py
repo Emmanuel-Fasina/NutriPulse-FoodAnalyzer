@@ -15,3 +15,6 @@ class IncompleteDataError(FoodAppError):
 
 class GeminiAPIError(FoodAppError):
     pass
+
+class APIHTTPError(FoodAppError):
+    pass

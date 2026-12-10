@@ -4,6 +4,7 @@ Analyzes nutrient values and produces traffic-light flags
 based on UK FSA / WHO thresholds per 100g.
 """
 import re
+from .exceptions import IncompleteDataError
 from .food_product import FoodProduct
 
 NUTRIENT_REGEX = re.compile(r"[\d.]+")  # extracts number from "12.5 g"
@@ -33,6 +34,7 @@ class NutritionAnalyzer:
         "energy_kcal":   {"low": 40,   "high": 450},
     }
 
+    VERDICT_NUTRIENTS = ("fat", "saturated_fat", "sugars", "salt")
     # EU Nutrient Reference Values (daily recommended intake)
     DAILY_REFERENCE = {
         "energy_kcal":   2000,
@@ -56,6 +58,10 @@ class NutritionAnalyzer:
                   'color': 'green' | 'amber' | 'red' | 'gray'
                 }
         """
+        # Testing on my own with no help from CLAUDE
+        if not product.is_complete():
+            raise IncompleteDataError("Product data is incomplete. Cannot analyze nutrients.")
+        
         n = product.nutrients
         flags = {}
 
@@ -94,7 +100,8 @@ class NutritionAnalyzer:
             'moderate' – 1–2 high flags
             'poor'     – 3+ high flags
         """
-        flags = self.analyze(product)
+        # flags = self.analyze(product)
+        flags = {k: v for k, v in self.analyze(product).items() if k in self.VERDICT_NUTRIENTS}
         high  = sum(1 for f in flags.values() if f["level"] == "high")
         low   = sum(1 for f in flags.values() if f["level"] == "low")
 
@@ -112,7 +119,8 @@ class NutritionAnalyzer:
         Returns:
             List of nutrient name strings e.g. ['sugars', 'fat']
         """
-        flags = self.analyze(product)
+        # flags = self.analyze(product)
+        flags = {k: v for k, v in self.analyze(product).items() if k in self.VERDICT_NUTRIENTS}
         return [k for k, v in flags.items() if v["level"] == "high"]
 
     @staticmethod
@@ -122,5 +130,15 @@ class NutritionAnalyzer:
         Returns:
             float if a number is found, else None
         """
+        if text is None or text == "":
+            return None
+
+        # Try a direct conversion first: handles real numbers and scientific notation
+        try:
+            return float(text)
+        except (TypeError, ValueError):
+            pass
+
+        # Fall back to the regex for values with units or extra text
         match = NUTRIENT_REGEX.search(str(text).replace(",", ""))
         return float(match.group()) if match else None

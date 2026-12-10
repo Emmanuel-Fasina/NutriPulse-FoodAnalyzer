@@ -1,6 +1,6 @@
 """
 classes/meal_generator.py
-Calls Google Gemini API (gemini-1.5-flash) to generate AI nutrition analysis.
+Calls Google Gemini API (gemini-2.5-flash) to generate AI nutrition analysis.
 Enforces strict JSON output to ensure the Streamlit UI parses it flawlessly.
 """
 import os
@@ -8,8 +8,9 @@ import json
 from typing import Optional
 
 # Import the standard Gemini SDK
-import google.generativeai as genai
-
+# import google.generativeai as genai
+from google import genai
+from google.genai import types
 from .food_product import FoodProduct
 from .nutrition_analyzer import NutritionAnalyzer
 from .exceptions import GeminiAPIError # Make sure this matches your exceptions.py
@@ -27,10 +28,7 @@ class MealSuggestionGenerator:
                 "GEMINI_API_KEY not set. Add it to your .env file. "
                 "Get a free key at: https://aistudio.google.com/app/apikey"
             )
-        
-        # Configure the Gemini library with your key
-        genai.configure(api_key=key)
-        self.model = genai.GenerativeModel(self.MODEL)
+        self.client = genai.Client(api_key=key)
         self.analyzer = NutritionAnalyzer()
 
     def generate_analysis(self, product: FoodProduct) -> dict:
@@ -39,15 +37,15 @@ class MealSuggestionGenerator:
         
         try:
             # We enforce JSON mode here so Gemini doesn't return markdown text
-            response = self.model.generate_content(
-                prompt,
-                generation_config=genai.types.GenerationConfig(
+            response = self.client.models.generate_content(
+                model = self.MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     temperature=0.3, # Low temperature keeps it factual and structured
                 )
             )
-            raw_text = response.text
-            data = json.loads(raw_text)
+            data = json.loads(response.text)
             
         except json.JSONDecodeError as e:
             raise GeminiAPIError(f"Gemini returned invalid JSON: {e}")
@@ -80,6 +78,18 @@ class MealSuggestionGenerator:
             "recipe":            data.get("recipe",          "No recipe provided."),
         }
 
+    # Units for each nutrient key (Open Food Facts *_100g values)
+    NUTRIENT_UNITS = {
+        "energy_kcal": "kcal",
+        "energy_kj": "kJ",
+        "energy": "kJ",          # OFF's plain "energy" field is in kJ
+    }
+    NUTRIENT_LABELS = {
+        "energy_kcal": "Energy",
+        "energy_kj": "Energy",
+        "saturated_fat": "Saturated Fat",
+    }
+
     def _build_prompt(self, product: FoodProduct) -> str:
         """Builds the strict instructions for the AI."""
         flags = self.analyzer.analyze(product)
@@ -89,9 +99,12 @@ class MealSuggestionGenerator:
         for key, flag in flags.items():
             if flag["value"] is not None:
                 pct   = daily.get(key, "?")
-                label = key.replace("_", " ").title()
+                label = self.NUTRIENT_LABELS.get(key, key.replace("_", " ").title())
+                unit  = self.NUTRIENT_UNITS.get(key, "g")   # default: grams
                 level = flag["level"].upper()
-                nutrient_lines.append(f"  - {label}: {flag['value']}g ({level} - {pct}% of daily intake)")
+                nutrient_lines.append(
+                    f"  - {label}: {flag['value']} {unit} ({level} - {pct}% of daily intake)"
+                )
         
         nutrients_str   = "\n".join(nutrient_lines) or "  No nutrient data available"
         ingredients_str = ", ".join(product.ingredients[:20]) if product.ingredients else "Not listed"

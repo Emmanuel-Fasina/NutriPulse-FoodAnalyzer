@@ -1,4 +1,5 @@
 import os
+import html
 import time
 import streamlit as st
 from dotenv import load_dotenv
@@ -15,6 +16,7 @@ from classes import (
     APIConnectionError,
     IncompleteDataError,
     GeminiAPIError,
+    APIHTTPError,
 )
 
 # Force reload the .env file in case it was changed
@@ -109,7 +111,11 @@ with tab_search:
         st.session_state.multi_results = None
 
         clean_query = search_query.strip()
-        is_barcode  = clean_query.isdigit() and len(clean_query) in [8, 12, 13]
+        # NEW: stop short searches before any network call
+        if not clean_query.isdigit() and len(clean_query) < 2:
+            st.session_state.search_error = ("warning", "Enter at least 2 characters to search.")
+        else:
+            is_barcode  = clean_query.isdigit() and len(clean_query) in [8, 12, 13]
         
         max_retries = 3
         retry_delay = 1.5
@@ -140,20 +146,50 @@ with tab_search:
                     st.session_state.search_error = ("warning", f"We couldn't find '{clean_query}' in the database.")
                     break
                     
-                except (APIConnectionError, Exception) as e:
-                    if attempt < max_retries - 1:
-                        time.sleep(retry_delay)
-                        continue
-                    else:
-                        error_str = str(e).lower()
-                        if "503" in error_str or "502" in error_str or "500" in error_str:
-                            msg = "The Open Food Facts database is currently overloaded or undergoing maintenance. Please try again in a few minutes."
-                        elif "timeout" in error_str:
-                            msg = "The database is responding too slowly right now. Please try again."
-                        else:
-                            msg = "We couldn't connect to the database. Please check your internet connection and try again."
+                # except (APIConnectionError, Exception) as e:
+                #     if attempt < max_retries - 1:
+                #         time.sleep(retry_delay)
+                #         continue
+                #     else:
+                #         error_str = str(e).lower()
+                #         if "503" in error_str or "502" in error_str or "500" in error_str:
+                #             msg = "The Open Food Facts database is currently overloaded or undergoing maintenance. Please try again in a few minutes."
+                #         elif "timeout" in error_str:
+                #             msg = "The database is responding too slowly right now. Please try again."
+                #         else:
+                #             msg = "We couldn't connect to the database. Please check your internet connection and try again."
                         
-                        st.session_state.search_error = ("error", msg)
+                #         st.session_state.search_error = ("error", msg)
+                
+                except InvalidBarcodeError:
+                    st.session_state.search_error = ("error", "That barcode doesn't look right. Please double-check the numbers.")
+                    break
+
+                except ProductNotFoundError:
+                    st.session_state.search_error = ("warning", f"We couldn't find '{clean_query}' in the database.")
+                    break
+
+                except ValueError as e:
+                    # Bad input, e.g. a search that's too short; retrying won't help
+                    st.session_state.search_error = ("warning", str(e))
+                    break
+
+                except APIHTTPError as e:
+                    # Server rejected the request (4xx); retrying won't help
+                    st.session_state.search_error = ("error", str(e))
+                    break
+
+                except APIConnectionError as e:
+                    # Only temporary problems are retried: no connection, timeout, 429, 5xx
+                    if attempt < max_retries - 1:
+                        time.sleep(retry_delay * (attempt + 1))   # 1.5s, then 3s
+                        continue
+                    st.session_state.search_error = ("error", str(e))
+
+                except Exception as e:
+                    # Unexpected bug: report it once, don't retry, don't blame the network
+                    st.session_state.search_error = ("error", f"Something went wrong while loading this product: {e}")
+                    break
 
         if st.session_state.search_error:
             level, msg = st.session_state.search_error
@@ -229,7 +265,7 @@ with tab_search:
                 badge_html += (
                     f"<div style='background:{color};color:white;padding:8px 14px;"
                     f"border-radius:99px;font-weight:700;font-size:0.95rem;'>"
-                    f"Nutri-Score {product.nutriscore}</div>"
+                    f"Nutri-Score {html.escape(str(product.nutriscore))}</div>"
                 )
             badge_html += "</div>"
             st.markdown(badge_html, unsafe_allow_html=True)
@@ -292,7 +328,7 @@ with tab_search:
                     f'<span style="background:#fee2e2;color:#991b1b;padding:4px 12px;'
                     f'border-radius:6px;font-weight:600;font-size:0.85rem;'
                     f'display:inline-block;margin:2px 4px 4px 0;">'
-                    f'⚠ {a}</span>'
+                    f'⚠ {html.escape(str(a))}</span>'
                     for a in product.allergens
                 )
                 st.markdown(allergen_html, unsafe_allow_html=True)
@@ -365,11 +401,11 @@ with tab_search:
                             ingredients = alt.get("ingredients", "")
                             card_html = (
                                 f"<div class='alt-card'>"
-                                f"<h4>{name}</h4>"
-                                f"<p>{reason}</p>"
+                                f"<h4>{html.escape(str(name))}</h4>"
+                                f"<p>{html.escape(str(reason))}</p>"
                             )
                             if ingredients:
-                                card_html += f"<small>Ingredients: {ingredients}</small>"
+                                card_html += f"<small>Ingredients: {html.escape(str(ingredients))}</small>"
                             card_html += "</div>"
                             st.markdown(card_html, unsafe_allow_html=True)
                     else:

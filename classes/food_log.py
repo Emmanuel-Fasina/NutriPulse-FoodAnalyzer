@@ -10,7 +10,7 @@ from pathlib import Path
 import pandas as pd
 from .food_product import FoodProduct
 
-
+DEFAULT_LOG_PATH = Path(__file__).resolve().parent / "data" / "food_log.json"
 class FoodLog:
     """Manages persistent storage of scanned food products.
 
@@ -23,9 +23,10 @@ class FoodLog:
         history = log.get_history()       # newest first
         log.to_csv('my_log.csv')
     """
-
-    def __init__(self, path: str = "data/food_log.json"):
-        self.path    = Path(path)
+    
+    def __init__(self, path: str | Path | None = None):
+        self.path = Path(path) if path else DEFAULT_LOG_PATH
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.entries: list = []
         self.load()
 

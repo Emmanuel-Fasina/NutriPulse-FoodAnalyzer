@@ -6,6 +6,7 @@ from .exceptions import (
     APIConnectionError,
     IncompleteDataError,
     GeminiAPIError,
+    APIHTTPError
 )
 from .off_client import OpenFoodFactsClient
 from .nutrition_analyzer import NutritionAnalyzer
