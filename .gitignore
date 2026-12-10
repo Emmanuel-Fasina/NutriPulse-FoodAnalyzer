@@ -1,6 +1,6 @@
 .env
 classes/data/food_log.json
-data/food_log.csv
+classes/data/food_log.csv
 __pycache__/
 *.pyc
 .DS_Store
